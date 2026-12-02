@@ -1,0 +1,22 @@
+# The process binds 127.0.0.1:8765. host networking makes that the host
+# loopback, which is what `tailscale serve` proxies to. A published port
+# would not reach a listener that only binds the container's loopback.
+services:
+  mcp:
+    build: .
+    network_mode: host
+    env_file:
+      - .env
+    environment:
+      # .env points PM_DB_PATH at the host filesystem. This overrides it
+      # with the read-only mount below. Other variables (T212 keys,
+      # EDGAR_IDENTITY) still come from .env.
+      PM_DB_PATH: /data/portmaster.db
+    volumes:
+      # The database file is read-only. Do not mount the whole data directory
+      # read-only: the snapshot is WAL, and SQLite needs to create a -shm file
+      # beside it or even SELECT fails. The CLI opens the file with mode=ro,
+      # so the database itself is not written. `pm sync` checkpoints when it
+      # exits, which is the file this mount reads.
+      - ./data/portmaster.db:/data/portmaster.db:ro
+    restart: unless-stopped

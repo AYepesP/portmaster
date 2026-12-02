@@ -151,16 +151,117 @@ pm prices AAPL --interval 1wk --since 2021-01-01 --until 2026-10-29 --json
 - Only `pm sync` writes the database.
 - `.env` and `data/*.db` are gitignored.
 
+## MCP server
+
+Read-only tools over the same commands, served on the tailnet. The process
+listens on `127.0.0.1:8765` only. `pm sync` is not a tool.
+
+The container installs Portmaster itself. It does not use the host `.venv`.
+`.env` is read at start from Compose (`env_file`); it is not copied into the
+image. Compose mounts `data/portmaster.db` read-only at `/data/portmaster.db`
+and sets `PM_DB_PATH` to that path, so the host path inside `.env` is not
+used inside the container. The CLI still opens that file with `mode=ro`.
+The directory around the file stays writable inside the container because
+SQLite needs to create a small `-shm` file next to a WAL database; mounting
+the whole directory read-only makes `SELECT` fail. On the host, without
+Docker, `pm` still loads `.env` from the repo root and the database from
+`PM_DB_PATH` or `data/portmaster.db`.
+
+If a sync is interrupted and leaves `data/portmaster.db-wal` behind, the
+container does not see that sidecar. Checkpoint it on the host, then the
+mounted file has the rows:
+
+```bash
+sqlite3 data/portmaster.db "PRAGMA wal_checkpoint(TRUNCATE);"
+```
+
+If the system Python has moved and the virtualenv is broken, recreate it
+(this is for the host CLI and the smoke-test client, not for the container):
+
+```bash
+cd /home/homeserver/homeserver/portmaster
+python3 -m venv .venv && .venv/bin/pip install -e .
+```
+
+Build and start. `data/portmaster.db` has to exist already (`pm sync`
+once). If that path is missing, Docker creates a directory there and the
+mount is wrong.
+
+```bash
+docker compose up -d --build
+```
+
+Publish it on the tailnet only. Ports 443 and 8443 are already used by other
+services. Do not add `--funnel`.
+
+```bash
+tailscale serve --bg --https=9443 http://127.0.0.1:8765
+```
+
+The endpoint is `https://homeserver.grayling-amberjack.ts.net:9443/mcp`.
+Requests proxied by that serve are sent with Host
+`homeserver.grayling-amberjack.ts.net:9443`, which the server allows, along
+with `127.0.0.1:8765` and `localhost:8765`. Other Host values are rejected.
+
+Smoke test from the repo venv (list tools, then `status`):
+
+```bash
+.venv/bin/python - <<'PY'
+import asyncio
+from mcp import Client
+
+async def main() -> None:
+    async with Client("http://127.0.0.1:8765/mcp") as client:
+        tools = await client.list_tools()
+        print([tool.name for tool in tools.tools])
+        status = await client.call_tool("status", {})
+        print(status.content[0].text)
+
+asyncio.run(main())
+PY
+```
+
+Stop the container and remove the tailnet listener (this does not touch
+serve config for other ports):
+
+```bash
+docker compose down
+tailscale serve --https=9443 off
+```
+
+`docker compose stop` leaves the container in place without restarting it.
+Do not run `tailscale serve reset`; that would also drop the listeners on
+443 and 8443.
+
+Optional. To limit port 9443 to your own devices, allow only your tailnet
+identity to reach the homeserver on that port, and drop any broader rule
+that already opens it. A snippet to merge into the tailnet policy:
+
+```json
+{
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["your-login@your-tailnet"],
+      "dst": ["homeserver:9443"]
+    }
+  ]
+}
+```
+
 ## Layout
 
 ```
 portmaster/
-├── src/portmaster/     # CLI, DB, T212 client, sync, edgar/, market/
+├── src/portmaster/     # CLI, DB, T212 client, sync, edgar/, market/, MCP server
 │   ├── t212/           # Trading 212 provider
 │   ├── edgar/          # Live SEC EDGAR fundamentals + earnings 8-K text
-│   └── market/         # Live Yahoo prices (yfinance)
+│   ├── market/         # Live Yahoo prices (yfinance)
+│   └── mcp_server.py   # read-only streamable HTTP MCP server
 ├── data/               # SQLite snapshot (gitignored)
 ├── systemd/            # user timer + oneshot service (T212 sync)
+├── Dockerfile
+├── docker-compose.yml
 ├── .env                # secrets (gitignored)
 └── .venv/
 ```
