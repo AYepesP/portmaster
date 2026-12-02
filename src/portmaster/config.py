@@ -36,12 +36,17 @@ class Config:
 
 
 def load_config(env_file: Path | None = None) -> Config:
-    """Load config. Missing credentials are allowed for read-only CLI commands."""
-    path = env_file or DEFAULT_ENV_FILE
-    if path.is_file():
-        load_dotenv(path)
-    else:
-        load_dotenv()
+    """Load config. Missing credentials are allowed for read-only CLI commands.
+
+    The MCP child sets PM_MCP. It must not read `.env`, or the T212 keys the
+    server stripped out of the environment would be loaded again.
+    """
+    if not os.getenv("PM_MCP"):
+        path = env_file or DEFAULT_ENV_FILE
+        if path.is_file():
+            load_dotenv(path)
+        else:
+            load_dotenv()
 
     env = (os.getenv("T212_ENV") or "live").strip().lower()
     if env not in BASE_URLS:

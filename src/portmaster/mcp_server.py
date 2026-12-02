@@ -139,6 +139,8 @@ def _cli_env() -> dict[str, str]:
     """Only the variables a read-only command needs. T212 keys stay out."""
     env = {key: os.environ[key] for key in _ENV_KEYS if os.environ.get(key)}
     env["NO_COLOR"] = "1"
+    # Tells load_config not to read .env back into this process.
+    env["PM_MCP"] = "1"
     return env
 
 
@@ -162,6 +164,7 @@ def _invoke_unlocked(args: list[str], timeout: float) -> str:
     command = [sys.executable, "-m", "portmaster.cli", *args, "--json"]
     proc = subprocess.Popen(
         command,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=_cli_env(),
@@ -169,43 +172,58 @@ def _invoke_unlocked(args: list[str], timeout: float) -> str:
     stdout_buf = bytearray()
     stderr_buf = bytearray()
     overflow = False
+    timed_out = False
 
     def _read_stdout() -> None:
         nonlocal overflow
         assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read(65536)
-            if not chunk:
-                return
-            if len(stdout_buf) < MAX_STDOUT_BYTES + 1:
-                stdout_buf.extend(chunk)
-            if len(stdout_buf) > MAX_STDOUT_BYTES:
-                overflow = True
-                proc.kill()
-                return
+        try:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    return
+                if len(stdout_buf) <= MAX_STDOUT_BYTES:
+                    stdout_buf.extend(chunk)
+                if len(stdout_buf) > MAX_STDOUT_BYTES:
+                    overflow = True
+                    proc.kill()
+                    return
+        except OSError:
+            return
 
     def _read_stderr() -> None:
         assert proc.stderr is not None
-        while True:
-            chunk = proc.stderr.read(65536)
-            if not chunk:
-                return
-            if len(stderr_buf) < 65536:
-                stderr_buf.extend(chunk)
+        try:
+            while True:
+                chunk = proc.stderr.read(65536)
+                if not chunk:
+                    return
+                if len(stderr_buf) < 65536:
+                    stderr_buf.extend(chunk)
+        except OSError:
+            return
 
     out_thread = threading.Thread(target=_read_stdout)
     err_thread = threading.Thread(target=_read_stderr)
     out_thread.start()
     err_thread.start()
-    timed_out = False
     try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        proc.wait()
-    out_thread.join()
-    err_thread.join()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            proc.kill()
+            proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        out_thread.join()
+        err_thread.join()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
 
     stderr_text = stderr_buf.decode(errors="replace")
     if timed_out:

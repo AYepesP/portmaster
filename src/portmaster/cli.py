@@ -520,6 +520,9 @@ def sql_cmd(
 
     try:
         with ro_connection(config.db_path) as conn:
+            # Stop hex(zeroblob), randomblob, and similar one-call allocations
+            # before they can reach the process memory cap.
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 10_000_000)
             conn.set_authorizer(_sql_authorizer)
             conn.set_progress_handler(_progress, 10_000)
             cur = conn.execute(query)

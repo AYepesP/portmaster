@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -52,6 +52,7 @@ REFUSED_SQL = [
     "VACUUM INTO '/tmp/portmaster-vacuum-out.db'",
     "SELECT 1; DROP TABLE positions",
     "WITH x AS (DELETE FROM positions RETURNING ticker) SELECT * FROM x",
+    "SELECT load_extension('x')",
 ]
 
 
@@ -134,22 +135,57 @@ def test_cli_env_drops_t212_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     assert env["PM_DB_PATH"] == "/tmp/portmaster.db"
 
 
-def test_error_does_not_contain_secrets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_cli_stderr_omits_secrets_when_keys_are_loaded(tmp_path: Path) -> None:
+    """Keys are in the CLI process. A pretty traceback would print them."""
     db_path = tmp_path / "portmaster.db"
     _fixture_db(db_path)
-    _use_db(monkeypatch, db_path)
-    caplog.set_level(logging.ERROR, logger="portmaster.mcp")
-    with pytest.raises(ToolError) as caught:
-        _invoke(["history", "--limit", str(10**20)], 30)
-    text = str(caught.value)
-    logged = caplog.text
-    assert FAKE_KEY not in text
-    assert FAKE_SECRET not in text
-    assert FAKE_KEY not in logged
-    assert FAKE_SECRET not in logged
-    assert len(text) <= 300
+    env = os.environ.copy()
+    env["T212_API_KEY"] = FAKE_KEY
+    env["T212_API_SECRET"] = FAKE_SECRET
+    env["PM_DB_PATH"] = str(db_path)
+    env.pop("PM_MCP", None)
+    env.pop("FORCE_COLOR", None)
+    env["NO_COLOR"] = "1"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "portmaster.cli",
+            "history",
+            "--limit",
+            str(10**20),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert completed.returncode != 0
+    combined = completed.stderr + completed.stdout
+    assert FAKE_KEY not in combined
+    assert FAKE_SECRET not in combined
+
+
+def test_mcp_child_does_not_reload_dotenv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(f"T212_API_KEY={FAKE_KEY}\nT212_API_SECRET={FAKE_SECRET}\n")
+    monkeypatch.setattr("portmaster.config.DEFAULT_ENV_FILE", env_file)
+    monkeypatch.delenv("T212_API_KEY", raising=False)
+    monkeypatch.delenv("T212_API_SECRET", raising=False)
+    monkeypatch.setenv("PM_MCP", "1")
+    from portmaster.config import load_config
+
+    hidden = load_config()
+    assert hidden.api_key == ""
+    assert hidden.api_secret == ""
+
+    monkeypatch.delenv("PM_MCP")
+    loaded = load_config()
+    assert loaded.api_key == FAKE_KEY
+    assert loaded.api_secret == FAKE_SECRET
 
 
 @pytest.mark.parametrize("query", REFUSED_SQL)
@@ -237,14 +273,17 @@ def test_sql_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert "interrupt" in str(caught.value).lower()
 
 
-def test_sql_stdout_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sql_length_limit_stops_zeroblob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     db_path = tmp_path / "portmaster.db"
     _fixture_db(db_path)
     _use_db(monkeypatch, db_path)
     with pytest.raises(ToolError) as caught:
-        _invoke(["sql", "SELECT hex(zeroblob(700000))"], 30)
-    assert "1MB" in str(caught.value)
-    assert FAKE_KEY not in str(caught.value)
+        _invoke(["sql", "SELECT hex(zeroblob(20000000))"], 30)
+    text = str(caught.value)
+    assert "1MB" not in text
+    assert "SQL error" in text
 
 
 def test_status_and_sql_against_fixture(
@@ -329,6 +368,17 @@ def test_disallowed_host_is_rejected() -> None:
                 content=b"{}",
             )
             assert allowed.status_code != 421, host
+
+        bad_origin = client.post(
+            MCP_PATH,
+            headers={
+                **headers,
+                "Host": ALLOWED_HOSTS[0],
+                "Origin": "https://evil.example",
+            },
+            content=b"{}",
+        )
+        assert bad_origin.status_code == 403
 
 
 def test_tailscale_login_header() -> None:
