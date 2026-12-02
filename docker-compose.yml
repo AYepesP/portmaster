@@ -1,22 +1,38 @@
-# The process binds 127.0.0.1:8765. host networking makes that the host
-# loopback, which is what `tailscale serve` proxies to. A published port
-# would not reach a listener that only binds the container's loopback.
+# Host networking so the process bind of 127.0.0.1:8765 is the host loopback
+# that `tailscale serve` proxies to.
 services:
   mcp:
     build: .
     network_mode: host
-    env_file:
-      - .env
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    pids_limit: 128
+    # EDGAR_IDENTITY only. T212 keys stay on the host for `pm sync`.
     environment:
-      # .env points PM_DB_PATH at the host filesystem. This overrides it
-      # with the read-only mount below. Other variables (T212 keys,
-      # EDGAR_IDENTITY) still come from .env.
-      PM_DB_PATH: /data/portmaster.db
+      - EDGAR_IDENTITY
+      - PM_DB_PATH=/data/portmaster.db
+      - HOME=/tmp
     volumes:
-      # The database file is read-only. Do not mount the whole data directory
-      # read-only: the snapshot is WAL, and SQLite needs to create a -shm file
-      # beside it or even SELECT fails. The CLI opens the file with mode=ro,
-      # so the database itself is not written. `pm sync` checkpoints when it
-      # exits, which is the file this mount reads.
-      - ./data/portmaster.db:/data/portmaster.db:ro
+      # The whole directory, so the WAL -wal and -shm sidecars are visible.
+      # The CLI opens the file with mode=ro and query_only.
+      - ./data:/data
+    tmpfs:
+      - /tmp
     restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; s=socket.create_connection(('127.0.0.1', 8765), 2); s.close()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

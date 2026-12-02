@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -33,6 +34,9 @@ app = typer.Typer(
     ),
     no_args_is_help=True,
     add_completion=False,
+    # Rich tracebacks print local variables. `config` holds the T212 keys.
+    pretty_exceptions_enable=False,
+    pretty_exceptions_show_locals=False,
 )
 console = Console()
 err_console = Console(stderr=True)
@@ -483,11 +487,21 @@ def txns_cmd(
     _emit(data, as_json=as_json, render=render)
 
 
-_FORBIDDEN_SQL = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|"
-    r"PRAGMA|VACUUM|REINDEX|TRIGGER|GRANT|REVOKE)\b",
-    re.IGNORECASE,
+_SQL_ROW_CAP = 1000
+_SQL_DEADLINE_S = 10
+_SQL_AUTHORIZER_OK = (
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+    sqlite3.SQLITE_RECURSIVE,
 )
+
+
+def _sql_authorizer(action: int, _arg1: str | None, _arg2: str | None, _db: str | None, _src: str | None) -> int:
+    """Allow reads only. Writes, ATTACH, and VACUUM are denied by SQLite itself."""
+    if action in _SQL_AUTHORIZER_OK:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
 
 
 @app.command("sql")
@@ -496,21 +510,23 @@ def sql_cmd(
     as_json: bool = typer.Option(False, "--json", help="Emit JSON"),
 ) -> None:
     """Run a read-only SELECT against the snapshot database."""
-    stripped = query.strip().rstrip(";").strip()
-    if not stripped.lower().startswith("select"):
-        err_console.print("[red]Only SELECT statements are allowed.[/red]")
-        raise typer.Exit(code=1)
-    if _FORBIDDEN_SQL.search(stripped):
-        err_console.print("[red]Query contains forbidden keywords.[/red]")
-        raise typer.Exit(code=1)
-
     config = load_config()
+    deadline = time.monotonic() + _SQL_DEADLINE_S
+
+    def _progress() -> int:
+        if time.monotonic() >= deadline:
+            return 1
+        return 0
+
     try:
         with ro_connection(config.db_path) as conn:
-            # Defense in depth — connection already has query_only
-            cur = conn.execute(stripped)
+            conn.set_authorizer(_sql_authorizer)
+            conn.set_progress_handler(_progress, 10_000)
+            cur = conn.execute(query)
             cols = [d[0] for d in cur.description] if cur.description else []
-            rows = [dict(zip(cols, row)) for row in cur.fetchall()]
+            fetched = cur.fetchmany(_SQL_ROW_CAP)
+            truncated = cur.fetchone() is not None
+            rows = [dict(zip(cols, row)) for row in fetched]
     except FileNotFoundError as exc:
         err_console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -518,7 +534,12 @@ def sql_cmd(
         err_console.print(f"[red]SQL error:[/red] {exc}")
         raise typer.Exit(code=1) from exc
 
-    data = {"columns": cols, "count": len(rows), "rows": rows}
+    data = {
+        "columns": cols,
+        "count": len(rows),
+        "truncated": truncated,
+        "rows": rows,
+    }
 
     def render(d: dict[str, Any]) -> None:
         if not d["columns"]:

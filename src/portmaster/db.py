@@ -132,7 +132,7 @@ def connect(db_path: Path, *, readonly: bool = False) -> sqlite3.Connection:
             raise FileNotFoundError(
                 f"Database not found at {db_path}. Run `pm sync` first."
             )
-        uri = f"file:{db_path}?mode=ro"
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
         conn.execute("PRAGMA query_only = ON")
     else:

@@ -157,23 +157,20 @@ Read-only tools over the same commands, served on the tailnet. The process
 listens on `127.0.0.1:8765` only. `pm sync` is not a tool.
 
 The container installs Portmaster itself. It does not use the host `.venv`.
-`.env` is read at start from Compose (`env_file`); it is not copied into the
-image. Compose mounts `data/portmaster.db` read-only at `/data/portmaster.db`
-and sets `PM_DB_PATH` to that path, so the host path inside `.env` is not
-used inside the container. The CLI still opens that file with `mode=ro`.
-The directory around the file stays writable inside the container because
-SQLite needs to create a small `-shm` file next to a WAL database; mounting
-the whole directory read-only makes `SELECT` fail. On the host, without
-Docker, `pm` still loads `.env` from the repo root and the database from
-`PM_DB_PATH` or `data/portmaster.db`.
+`.env` is not copied into the image and is not loaded into the container.
+Compose passes `EDGAR_IDENTITY` only. The Trading 212 keys stay on the host:
+read-only commands do not need them, and `pm sync` (the only writer) runs
+on the host, not in the container. On the host, without Docker, `pm` still
+loads `.env` from the repo root and the database from `PM_DB_PATH` or
+`data/portmaster.db`.
 
-If a sync is interrupted and leaves `data/portmaster.db-wal` behind, the
-container does not see that sidecar. Checkpoint it on the host, then the
-mounted file has the rows:
-
-```bash
-sqlite3 data/portmaster.db "PRAGMA wal_checkpoint(TRUNCATE);"
-```
+Compose mounts the whole `data/` directory at `/data` and sets
+`PM_DB_PATH=/data/portmaster.db`. That directory holds the WAL `-wal` and
+`-shm` sidecars, so a read sees the same snapshot the host does. The CLI
+opens the file with `mode=ro` and `PRAGMA query_only`. The container root
+filesystem is read-only; the process runs as uid 1000. `data/` has to be
+readable by that user. If your uid is not 1000, set `user:` in
+`docker-compose.yml` to the output of `id -u`:`id -g`.
 
 If the system Python has moved and the virtualenv is broken, recreate it
 (this is for the host CLI and the smoke-test client, not for the container):
@@ -183,9 +180,7 @@ cd /home/homeserver/homeserver/portmaster
 python3 -m venv .venv && .venv/bin/pip install -e .
 ```
 
-Build and start. `data/portmaster.db` has to exist already (`pm sync`
-once). If that path is missing, Docker creates a directory there and the
-mount is wrong.
+Build and start. `data/portmaster.db` has to exist already (`pm sync` once).
 
 ```bash
 docker compose up -d --build
@@ -233,9 +228,8 @@ tailscale serve --https=9443 off
 Do not run `tailscale serve reset`; that would also drop the listeners on
 443 and 8443.
 
-Optional. To limit port 9443 to your own devices, allow only your tailnet
-identity to reach the homeserver on that port, and drop any broader rule
-that already opens it. A snippet to merge into the tailnet policy:
+The tailnet policy is the only auth in front of this port. Limit 9443 to
+your own devices, and remove any broader rule that already opens it:
 
 ```json
 {
@@ -247,6 +241,34 @@ that already opens it. A snippet to merge into the tailnet policy:
     }
   ]
 }
+```
+
+## Before merging
+
+On the Dell, from this repo, after `data/portmaster.db` exists:
+
+```bash
+docker compose up -d --build
+tailscale serve --bg --https=9443 http://127.0.0.1:8765
+```
+
+Then one MCP call through the tailnet URL, not through localhost. That is
+the check that `tailscale serve` forwards Host
+`homeserver.grayling-amberjack.ts.net:9443`. A 421 means the Host header
+did not match; the tools themselves are not the problem.
+
+```bash
+.venv/bin/python - <<'PY'
+import asyncio
+from mcp import Client
+
+async def main() -> None:
+    async with Client("https://homeserver.grayling-amberjack.ts.net:9443/mcp") as client:
+        status = await client.call_tool("status", {})
+        print(status.is_error, status.content[0].text)
+
+asyncio.run(main())
+PY
 ```
 
 ## Layout
