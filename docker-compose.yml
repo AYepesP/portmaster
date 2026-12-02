@@ -1,0 +1,38 @@
+# Host networking so the process bind of 127.0.0.1:8765 is the host loopback
+# that `tailscale serve` proxies to.
+services:
+  mcp:
+    build: .
+    network_mode: host
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 128
+    # EDGAR_IDENTITY only. T212 keys stay on the host for `pm sync`.
+    environment:
+      - EDGAR_IDENTITY
+      - PM_DB_PATH=/data/portmaster.db
+      - HOME=/tmp
+    volumes:
+      # The whole directory, so the WAL -wal and -shm sidecars are visible.
+      # The CLI opens the file with mode=ro and query_only.
+      - ./data:/data
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; s=socket.create_connection(('127.0.0.1', 8765), 2); s.close()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
