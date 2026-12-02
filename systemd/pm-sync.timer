@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Portmaster Trading 212 sync every 20 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=20min
+Persistent=true
+Unit=pm-sync.service
+
+[Install]
+WantedBy=timers.target

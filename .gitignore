@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.env
+data/
+*.db
+*.sqlite
+*.sqlite3
+.backup-*/
+.env.*
+!.env.example
+*.db-*
+.venv.broken-*/

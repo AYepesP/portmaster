@@ -1,0 +1,14 @@
+[Unit]
+Description=Portmaster Trading 212 snapshot sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/homeserver/homeserver/portmaster
+EnvironmentFile=-/home/homeserver/homeserver/portmaster/.env
+ExecStart=/home/homeserver/homeserver/portmaster/.venv/bin/pm sync
+Nice=10
+
+[Install]
+WantedBy=default.target
